@@ -1,0 +1,31 @@
+{
+  "schema_version": 2,
+  "name": "Signal Mushroom",
+  "parameters": ["Canopy radius", "Stalk radius", "Vent radius"],
+  "tint": [0.94, 0.42, 0.35],
+  "root": {"union": [
+    {"union": [
+      {"difference": [
+        {"intersection": [
+          {"sphere": [[0, 0.17, 0], {"parameter": 0, "range": [1.22, 1.67]}]},
+          {"box": [[0, 1.58, 0], [1.8, 1.08, 1.8]]}
+        ]},
+        {"union": [
+          {"cylinder": [[0.61, 1, 0.56], {"parameter": 2, "range": [0.12, 0.3]}, 1]},
+          {"union": [
+            {"cylinder": [[-0.65, 1, 0.49], {"parameter": 2, "range": [0.12, 0.3]}, 1]},
+            {"cylinder": [[0.05, 1, -0.73], {"parameter": 2, "range": [0.12, 0.3]}, 1]}
+          ]}
+        ]}
+      ]},
+      {"cylinder": [[0, -0.29, 0], {"parameter": 1, "range": [0.25, 0.5]}, 0.9]}
+    ]},
+    {"union": [
+      {"cylinder": [[0, -1.09, 0], 0.66, 0.1]},
+      {"union": [
+        {"torus": [[0, -0.79, 0], 0.49, 0.09]},
+        {"torus": [[0, 0.36, 0], 0.48, 0.1]}
+      ]}
+    ]}
+  ]}
+}

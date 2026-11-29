@@ -1,0 +1,7 @@
+{
+  "schema_version": 2,
+  "name": "Empty Workshop",
+  "parameters": ["Control 1", "Control 2", "Control 3"],
+  "tint": [0.42, 0.8, 0.69],
+  "root": null
+}
