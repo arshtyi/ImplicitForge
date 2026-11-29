@@ -2,9 +2,11 @@ mod stamp_controls;
 mod text;
 mod ui;
 mod ui_worker;
+mod value_input;
 mod window_latency;
 
 use std::error::Error;
+use std::fmt::Write;
 use std::num::NonZeroU32;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -12,7 +14,7 @@ use std::time::Instant;
 
 use implicit_forge::render::Camera;
 use implicit_forge::scene::{
-    DEMO_COUNT, MAX_INSTRUCTIONS, Scene, Stamp, StampAxis, StampOp, StampShape, demo,
+    DEMO_COUNT, MAX_INSTRUCTIONS, Scene, Stamp, StampAxis, StampOp, StampShape, catalog_index, demo,
 };
 use softbuffer::{Context, Surface};
 use ui::{Editor, Hit, Layout, Panel};
@@ -51,12 +53,14 @@ enum Drag {
 }
 
 struct Design {
-    scene: Arc<Scene>,
     base_len: usize,
     values: [f32; 3],
     stamp: Stamp,
     enabled: bool,
     applied: Vec<Stamp>,
+    // None after an edit to the preset parameters or the applied stamp list.
+    applied_scene: Option<Arc<Scene>>,
+    scene: Arc<Scene>,
     dirty: bool,
 }
 
@@ -66,6 +70,7 @@ impl Design {
         let scene = Arc::new(demo(index, values));
         Self {
             base_len: scene.code.len(),
+            applied_scene: Some(Arc::clone(&scene)),
             scene,
             values,
             stamp: Stamp::default(),
@@ -76,17 +81,46 @@ impl Design {
     }
 
     fn has_room(&self) -> bool {
-        self.base_len + 2 * (self.applied.len() + 1) <= MAX_INSTRUCTIONS
+        // From empty the first additive leaf needs no operator. All later
+        // stamps cost two instructions. Never retain a leading no-op.
+        let capacity = if self.base_len == 0 {
+            MAX_INSTRUCTIONS.div_ceil(2)
+        } else {
+            (MAX_INSTRUCTIONS - self.base_len) / 2
+        };
+        self.applied.len() < capacity
+    }
+
+    fn can_apply(&self) -> bool {
+        self.enabled
+            && self.has_room()
+            && (self.base_len != 0
+                || !self.applied.is_empty()
+                || matches!(self.stamp.op, StampOp::Union | StampOp::Smooth))
     }
 
     fn refresh(&mut self, index: usize) {
-        if self.dirty {
-            let mut scene = demo(index, self.values).with_stamps(&self.applied, true);
-            if self.enabled {
-                scene = scene.with_stamp(self.stamp);
+        if !self.dirty {
+            return;
+        }
+        let base = self.applied_scene.get_or_insert_with(|| {
+            Arc::new(demo(index, self.values).with_stamps(&self.applied, true))
+        });
+        self.scene = if self.enabled {
+            Arc::new((**base).clone().with_stamp(self.stamp))
+        } else {
+            Arc::clone(base)
+        };
+        self.dirty = false;
+    }
+
+    fn numeric(&self, editor: Editor, index: usize) -> (f32, (f32, f32)) {
+        match editor {
+            Editor::Scene => (self.values[index] * 100., (0., 100.)),
+            _ => {
+                let field = editor.field(self.stamp, index);
+                (field.value(self.stamp), field.range())
             }
-            self.scene = Arc::new(scene);
-            self.dirty = false;
         }
     }
 }
@@ -107,6 +141,7 @@ struct App {
     schedule: Schedule,
     designs: [Design; DEMO_COUNT],
     selected: usize,
+    catalog_page: usize,
     editor: Editor,
     active_slider: usize,
     camera: Camera,
@@ -114,6 +149,8 @@ struct App {
     want_adapter: bool,
     pruned: bool,
     heatmap: bool,
+    numeric_edit: Option<value_input::Draft>,
+    numeric_values: Vec<String>,
     image: Option<Image>,
     image_ticket: Option<Ticket>,
     latency: Option<window_latency::Recorder>,
@@ -137,6 +174,7 @@ impl App {
             editor: Editor::Scene,
             active_slider: 0,
             selected: 0,
+            catalog_page: 0,
             camera: Camera::default(),
             adapter: if cpu_only {
                 Adapter::Disabled
@@ -146,6 +184,8 @@ impl App {
             want_adapter: false,
             pruned: true,
             heatmap: false,
+            numeric_edit: None,
+            numeric_values: Vec::new(),
             image: None,
             image_ticket: None,
             latency: window_latency::Recorder::from_env(),
@@ -201,7 +241,9 @@ impl App {
     }
 
     fn backend(&self) -> Backend {
-        if let (true, Adapter::Ready { backend, .. }) = (self.want_adapter, &self.adapter) {
+        if self.want_adapter
+            && let Adapter::Ready { backend, .. } = &self.adapter
+        {
             *backend
         } else if self.pruned {
             Backend::CpuPruned
@@ -252,6 +294,19 @@ impl App {
         d.surface.resize(w, h)?;
         let mut buffer = d.surface.buffer_mut()?;
         let design = &self.designs[self.selected];
+        let count = self
+            .editor
+            .sliders(design.stamp, design.scene.parameter_count);
+        self.numeric_values.resize_with(count, String::new);
+        for (index, text) in self.numeric_values.iter_mut().enumerate() {
+            if let Some(draft) = self.numeric_edit.as_ref().filter(|d| d.index == index) {
+                text.clone_from(&draft.text);
+            } else {
+                let (value, _) = design.numeric(self.editor, index);
+                text.clear();
+                write!(text, "{value}").expect("writing to String");
+            }
+        }
         ui::paint(
             &mut buffer,
             l,
@@ -260,13 +315,23 @@ impl App {
                 names: self.designs.each_ref().map(|d| d.scene.name.as_str()),
                 selected: self.selected,
                 parameter_names: design.scene.parameter_names.each_ref().map(String::as_str),
+                catalog_page: self.catalog_page,
+                parameter_count: design.scene.parameter_count,
                 values: design.values,
+                numeric_values: &self.numeric_values,
+                numeric_field: self.numeric_edit.as_ref().map(|input| input.index),
+                numeric_invalid: self
+                    .numeric_edit
+                    .as_ref()
+                    .is_some_and(|d| d.value().is_err()),
+                numeric_hint: self.numeric_edit.as_ref().map(|d| d.range),
                 editor: self.editor,
                 active_slider: self.active_slider,
                 stamp: design.stamp,
                 stamp_enabled: design.enabled,
                 applied: design.applied.len(),
-                can_apply: design.enabled && design.has_room(),
+                can_apply: design.can_apply(),
+                can_preview: design.enabled || design.has_room(),
                 backend,
                 heatmap: self.heatmap,
                 adapter: self.adapter.note(),
@@ -294,7 +359,72 @@ impl App {
         Ok(())
     }
 
+    fn open_numeric(&mut self, index: usize) {
+        let design = &self.designs[self.selected];
+        let (value, range) = design.numeric(self.editor, index);
+        self.numeric_edit = Some(value_input::Draft::new(index, value, range));
+        self.active_slider = index;
+        self.drag = None;
+        self.redraw();
+    }
+
+    fn numeric_key(&mut self, code: KeyCode, text: Option<&str>) -> bool {
+        use value_input::Action;
+        let Some(draft) = &mut self.numeric_edit else {
+            return false;
+        };
+        match draft.key(code, text) {
+            Action::Redraw => self.redraw(),
+            Action::Cancel => {
+                self.numeric_edit = None;
+                self.redraw();
+            }
+            Action::Commit => self.finish_numeric(false),
+            Action::Blur => {
+                self.finish_numeric(true);
+                return false;
+            }
+        }
+        true
+    }
+
+    // Enter keeps an invalid draft focused for correction. On blur, discard
+    // it before any action that can change the meaning or number of fields.
+    fn finish_numeric(&mut self, blur: bool) {
+        let Some(draft) = &self.numeric_edit else {
+            return;
+        };
+        let index = draft.index;
+        let value = draft.value();
+        if value.is_err() && !blur {
+            self.redraw();
+            return;
+        }
+        self.numeric_edit = None;
+        if let Ok(Some(value)) = value {
+            let design = &mut self.designs[self.selected];
+            if value == design.numeric(self.editor, index).0 {
+                self.redraw();
+                return;
+            }
+            if self.editor == Editor::Scene {
+                design.values[index] = value / 100.;
+                design.applied_scene = None;
+            } else {
+                self.editor
+                    .field(design.stamp, index)
+                    .set_value(&mut design.stamp, value);
+            }
+            if self.editor == Editor::Scene || design.enabled {
+                self.geometry_changed();
+                return;
+            }
+        }
+        self.redraw();
+    }
+
     fn select(&mut self, index: usize) {
+        self.redraw();
         if self.selected != index {
             self.selected = index;
             self.active_slider = 0;
@@ -309,23 +439,32 @@ impl App {
         self.change(false);
     }
 
-    fn slider_value(&self) -> f32 {
+    fn slider_value(&self) -> Option<f32> {
         let d = &self.designs[self.selected];
-        match self.editor {
+        if self.active_slider >= self.editor.sliders(d.stamp, d.scene.parameter_count) {
+            return None;
+        }
+        Some(match self.editor {
             Editor::Scene => d.values[self.active_slider],
             editor => editor.field(d.stamp, self.active_slider).fraction(d.stamp),
-        }
+        })
     }
 
     fn parameter(&mut self, knob: f32) {
         let v = knob.clamp(0., 1.);
-        if v == self.slider_value() {
+        let Some(current) = self.slider_value() else {
+            return;
+        };
+        if v == current {
             self.redraw();
             return;
         }
         let d = &mut self.designs[self.selected];
         match self.editor {
-            Editor::Scene => d.values[self.active_slider] = v,
+            Editor::Scene => {
+                d.values[self.active_slider] = v;
+                d.applied_scene = None;
+            }
             editor => editor
                 .field(d.stamp, self.active_slider)
                 .set(&mut d.stamp, v),
@@ -349,12 +488,12 @@ impl App {
         match action {
             Hit::EnableStamp if d.enabled || d.has_room() => d.enabled = !d.enabled,
             Hit::Shape => {
-                d.stamp.shape = match d.stamp.shape {
-                    StampShape::Sphere => StampShape::Box,
-                    StampShape::Box => StampShape::Torus,
-                    StampShape::Torus => StampShape::Cylinder,
-                    StampShape::Cylinder => StampShape::Sphere,
-                }
+                let shapes = StampShape::ALL;
+                let index = shapes
+                    .iter()
+                    .position(|&s| s == d.stamp.shape)
+                    .expect("listed shape");
+                d.stamp.shape = shapes[(index + 1) % shapes.len()];
             }
             Hit::Operation => {
                 d.stamp.op = match d.stamp.op {
@@ -372,18 +511,25 @@ impl App {
                     StampAxis::Z => StampAxis::Y,
                 };
             }
-            Hit::Apply if d.enabled && d.has_room() => {
+            Hit::Apply if d.can_apply() => {
                 d.applied.push(d.stamp);
+                d.applied_scene = None;
                 d.enabled = false;
             }
             Hit::Undo if !d.applied.is_empty() => {
                 d.applied.pop();
+                d.applied_scene = None;
                 d.enabled = false;
             }
             _ => return,
         }
-        self.active_slider = self.active_slider.min(self.editor.sliders(d.stamp) - 1);
-        self.geometry_changed();
+        let count = self.editor.sliders(d.stamp, d.scene.parameter_count);
+        self.active_slider = self.active_slider.min(count.saturating_sub(1));
+        if d.enabled || matches!(action, Hit::EnableStamp | Hit::Apply | Hit::Undo) {
+            self.geometry_changed();
+        } else {
+            self.redraw();
+        }
     }
 
     fn fullscreen(&mut self) {
@@ -434,10 +580,6 @@ impl App {
         if matches!(self.adapter, Adapter::Disabled) || requested == self.want_adapter {
             return;
         }
-        if requested && self.heatmap {
-            self.heatmap = false;
-            self.change(true);
-        }
         self.want_adapter = requested;
         if requested && matches!(self.adapter, Adapter::Untried | Adapter::Failed(_)) {
             self.adapter = Adapter::Probing;
@@ -455,40 +597,65 @@ impl App {
 
     fn toggle_heatmap(&mut self) {
         self.heatmap = !self.heatmap;
-        self.want_adapter = false;
         self.change(true);
     }
 
     fn toggle_cpu_mode(&mut self) {
-        self.want_adapter = false;
+        if matches!(self.backend(), Backend::Gpu | Backend::Software) {
+            return;
+        }
         self.pruned = !self.pruned;
         self.change(true);
     }
 
     fn key(&mut self, code: KeyCode, repeat: bool, events: &ActiveEventLoop) {
+        if self.editor == Editor::Scene
+            && !repeat
+            && let Some(slot) = match code {
+                KeyCode::Digit0 | KeyCode::Numpad0 => Some(0),
+                KeyCode::Digit1 | KeyCode::Numpad1 => Some(1),
+                KeyCode::Digit2 | KeyCode::Numpad2 => Some(2),
+                KeyCode::Digit3 | KeyCode::Numpad3 => Some(3),
+                KeyCode::Digit4 | KeyCode::Numpad4 => Some(4),
+                KeyCode::Digit5 | KeyCode::Numpad5 => Some(5),
+                KeyCode::Digit6 | KeyCode::Numpad6 => Some(6),
+                KeyCode::Digit7 | KeyCode::Numpad7 => Some(7),
+                KeyCode::Digit8 | KeyCode::Numpad8 => Some(8),
+                KeyCode::Digit9 | KeyCode::Numpad9 => Some(9),
+                _ => None,
+            }
+            && let Some(index) = catalog_index(self.catalog_page, slot)
+        {
+            self.select(index);
+            return;
+        }
         match code {
-            KeyCode::Digit1 => self.select(0),
-            KeyCode::Digit2 => self.select(1),
-            KeyCode::Digit3 => self.select(2),
-            KeyCode::Digit4 => self.select(3),
-            KeyCode::Digit5 => self.select(4),
-            KeyCode::Digit6 => self.select(5),
-            KeyCode::Digit7 => self.select(6),
-            KeyCode::Digit8 => self.select(7),
-            KeyCode::Digit9 => self.select(8),
             KeyCode::ArrowLeft => self.orbit(-0.09, 0.),
             KeyCode::ArrowRight => self.orbit(0.09, 0.),
             KeyCode::ArrowUp => self.orbit(0., 0.07),
             KeyCode::ArrowDown => self.orbit(0., -0.07),
             KeyCode::Equal | KeyCode::NumpadAdd => self.zoom(1.),
             KeyCode::Minus | KeyCode::NumpadSubtract => self.zoom(-1.),
-            KeyCode::BracketLeft => self.parameter(self.slider_value() - 0.05),
-            KeyCode::BracketRight => self.parameter(self.slider_value() + 0.05),
+            KeyCode::BracketLeft | KeyCode::BracketRight => {
+                if let Some(value) = self.slider_value() {
+                    self.parameter(
+                        value
+                            + if code == KeyCode::BracketRight {
+                                0.05
+                            } else {
+                                -0.05
+                            },
+                    );
+                }
+            }
             KeyCode::KeyH if !repeat => self.toggle_heatmap(),
             KeyCode::Tab if !repeat => {
-                let count = self.editor.sliders(self.designs[self.selected].stamp);
-                self.active_slider = (self.active_slider + 1) % count;
-                self.redraw();
+                let d = &self.designs[self.selected];
+                let count = self.editor.sliders(d.stamp, d.scene.parameter_count);
+                if count > 0 {
+                    self.active_slider = (self.active_slider + 1) % count;
+                    self.redraw();
+                }
             }
             KeyCode::KeyT if !repeat => self.editor(if self.editor != Editor::Scene {
                 Editor::Scene
@@ -498,7 +665,7 @@ impl App {
             KeyCode::Space if !repeat && self.editor != Editor::Scene => {
                 self.tool_action(Hit::EnableStamp)
             }
-            KeyCode::Enter if !repeat && self.editor != Editor::Scene => {
+            KeyCode::Enter | KeyCode::NumpadEnter if !repeat && self.editor != Editor::Scene => {
                 self.tool_action(Hit::Apply)
             }
             KeyCode::Backspace if !repeat && self.editor != Editor::Scene => {
@@ -519,7 +686,7 @@ impl App {
             {
                 self.fullscreen()
             }
-            KeyCode::Escape => events.exit(),
+            KeyCode::Escape if !repeat => events.exit(),
             _ => {}
         }
     }
@@ -528,18 +695,39 @@ impl App {
         let Some((x, y)) = self.cursor else {
             return;
         };
-        let Some(d) = &self.desktop else {
-            return;
-        };
-        match l.hit(
-            x,
-            y,
+        let design = &self.designs[self.selected];
+        let own_frame = self.desktop.as_ref().is_some_and(|d| d.own_frame);
+        let hit = l.hit(
+            [x, y],
             self.editor,
-            d.own_frame,
-            self.designs[self.selected].stamp,
-        ) {
+            own_frame,
+            design.stamp,
+            design.scene.parameter_count,
+            self.catalog_page,
+        );
+        if self
+            .numeric_edit
+            .as_ref()
+            .is_some_and(|draft| hit == Some(Hit::Numeric(draft.index)))
+        {
+            return;
+        }
+        if let Some(Hit::Page(page)) = hit {
+            self.numeric_edit = None;
+            self.catalog_page = page;
+            self.drag = None;
+            self.redraw();
+            return;
+        }
+        self.finish_numeric(true);
+        let Some(d) = &self.desktop else { return };
+        match hit {
             Some(Hit::View) => self.drag = Some(Drag::Orbit),
-            Some(Hit::Scene(index)) => self.select(index),
+            Some(Hit::Scene { page, slot }) => {
+                if let Some(index) = catalog_index(page, slot) {
+                    self.select(index);
+                }
+            }
             Some(Hit::Editor(editor)) => self.editor(editor),
             Some(Hit::Fields) => self.editor(if self.editor == Editor::Place {
                 Editor::Tool
@@ -551,6 +739,7 @@ impl App {
                 self.drag = Some(Drag::Parameter);
                 self.parameter(l.knob(x));
             }
+            Some(Hit::Numeric(index)) => self.open_numeric(index),
             Some(Hit::Heatmap) => self.toggle_heatmap(),
             Some(Hit::Mode) => self.toggle_cpu_mode(),
             Some(Hit::Cpu) => self.set_gpu(false),
@@ -584,6 +773,7 @@ impl ApplicationHandler<Event> for App {
     }
 
     fn suspended(&mut self, events: &ActiveEventLoop) {
+        self.finish_numeric(true);
         self.desktop = None;
         self.drag = None;
         self.cursor = None;
@@ -613,13 +803,19 @@ impl ApplicationHandler<Event> for App {
                     Ok(Some(image)) if publish => {
                         if self.trace {
                             eprintln!(
-                                "frame scene=\"{}\" stage={} size={}x{} backend=\"{}\" ms={:.2}",
+                                "frame scene=\"{}\" stage={} size={}x{} backend=\"{}\" ms={:.2} heatmap={} steps={} evals={} applied={} preview={} instructions={}",
                                 self.designs[self.selected].scene.name,
                                 image.stage.label(),
                                 image.size[0],
                                 image.size[1],
                                 image.backend.label(),
-                                image.elapsed.as_secs_f64() * 1000.
+                                image.elapsed.as_secs_f64() * 1000.,
+                                image.heatmap,
+                                image.steps,
+                                image.evals,
+                                self.designs[self.selected].applied.len(),
+                                self.designs[self.selected].enabled,
+                                self.designs[self.selected].scene.code.len(),
                             );
                         }
                         self.image = Some(image);
@@ -660,7 +856,9 @@ impl ApplicationHandler<Event> for App {
                 }
             }
             WindowEvent::KeyboardInput { event, .. } if event.state.is_pressed() => {
-                if let PhysicalKey::Code(code) = event.physical_key {
+                if let PhysicalKey::Code(code) = event.physical_key
+                    && !self.numeric_key(code, event.text.as_deref())
+                {
                     self.key(code, event.repeat, events);
                 }
             }
@@ -686,6 +884,12 @@ impl ApplicationHandler<Event> for App {
                     self.drag = None;
                 }
             }
+            WindowEvent::MouseInput {
+                state: ElementState::Pressed,
+                ..
+            } => {
+                self.finish_numeric(true);
+            }
             WindowEvent::CursorMoved { position, .. } => {
                 let (x, y) = (position.x, position.y);
                 let previous = self.cursor.replace((x, y));
@@ -705,11 +909,12 @@ impl ApplicationHandler<Event> for App {
                 if self.cursor.is_some_and(|(x, y)| {
                     matches!(
                         l.hit(
-                            x,
-                            y,
+                            [x, y],
                             self.editor,
                             d.own_frame,
-                            self.designs[self.selected].stamp
+                            self.designs[self.selected].stamp,
+                            self.designs[self.selected].scene.parameter_count,
+                            self.catalog_page,
                         ),
                         Some(Hit::View)
                     )
@@ -720,7 +925,12 @@ impl ApplicationHandler<Event> for App {
                     MouseScrollDelta::PixelDelta(pos) => pos.y as f32 / 60.,
                 });
             }
-            WindowEvent::Focused(false) | WindowEvent::CursorLeft { .. } => {
+            WindowEvent::Focused(false) => {
+                self.finish_numeric(true);
+                self.drag = None;
+                self.cursor = None;
+            }
+            WindowEvent::CursorLeft { .. } => {
                 self.drag = None;
                 self.cursor = None;
             }
@@ -758,4 +968,31 @@ fn main() -> Result<(), Box<dyn Error>> {
         return Err(error.into());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_workshop_accepts_128_additions_and_no_initial_cuts() {
+        let mut design = Design::new(12);
+        design.enabled = true;
+        for op in [
+            StampOp::Subtract,
+            StampOp::Intersect,
+            StampOp::SmoothSubtract,
+        ] {
+            design.stamp.op = op;
+            assert!(!design.can_apply());
+        }
+        design.stamp.op = StampOp::Smooth;
+        assert!(design.can_apply());
+        design.stamp.op = StampOp::Union;
+        for _ in 0..128 {
+            assert!(design.can_apply());
+            design.applied.push(design.stamp);
+        }
+        assert!(!design.has_room());
+    }
 }

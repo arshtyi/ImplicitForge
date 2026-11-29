@@ -9,6 +9,9 @@ mod stamp_tree;
 pub const MAX_INSTRUCTIONS: usize = 255;
 pub const MAX_STACK: usize = 64;
 const MAX_MAGNITUDE: f32 = 1_000_000.0;
+/// Object distance for the zero-instruction program. Beyond every march limit,
+/// but finite so a ray that misses can step normally (same contract in WGSL).
+const EMPTY_DISTANCE: f32 = 1.0e30;
 const SPHERE: u32 = 0;
 const BOX: u32 = 1;
 const TORUS: u32 = 2;
@@ -18,6 +21,8 @@ const INTERSECTION: u32 = 5;
 const SMOOTH: u32 = 6;
 const CYLINDER: u32 = 7;
 const SMOOTH_SUBTRACT: u32 = 8;
+const CAPSULE: u32 = 9;
+const ROUNDED_BOX: u32 = 10;
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
@@ -41,7 +46,10 @@ impl Instruction {
     }
 
     fn is_leaf(&self) -> bool {
-        matches!(self.op[0], SPHERE | BOX | TORUS | CYLINDER)
+        matches!(
+            self.op[0],
+            SPHERE | BOX | TORUS | CYLINDER | CAPSULE | ROUNDED_BOX
+        )
     }
 
     fn validate(&self) -> Result<(), &'static str> {
@@ -54,17 +62,22 @@ impl Instruction {
             return Err("nonfinite or excessive coordinate");
         }
         // Boxes encode world half-extents. Only surfaces of revolution use op.y.
-        if self.op[1] != 0 && !(matches!(self.op[0], TORUS | CYLINDER) && self.op[1] <= 2) {
+        if self.op[1] != 0 && !(matches!(self.op[0], TORUS | CYLINDER | CAPSULE) && self.op[1] <= 2)
+        {
             return Err("invalid primitive axis");
         }
         let dimensions = match self.op[0] {
             SPHERE => 1,
             BOX => 3,
-            TORUS | CYLINDER => 2,
+            TORUS | CYLINDER | CAPSULE => 2,
+            ROUNDED_BOX => 4,
             SMOOTH | SMOOTH_SUBTRACT if self.size[0] < 0.0 => return Err("negative blend width"),
             UNION | DIFFERENCE | INTERSECTION | SMOOTH | SMOOTH_SUBTRACT => 0,
             _ => return Err("unknown opcode"),
         };
+        if self.op[0] == ROUNDED_BOX && self.size[3] > Vec3::from_slice(&self.size).min_element() {
+            return Err("corner radius exceeds smallest half-extent");
+        }
         if self.size[..dimensions].iter().any(|&x| x <= 0.0) {
             return Err("nonpositive shape dimension");
         }
@@ -72,7 +85,8 @@ impl Instruction {
     }
 }
 
-/// Validates the storage/stack contract before interpreting or uploading a program.
+/// An empty program denotes the empty set and returns the finite miss distance 1e30.
+/// Every nonempty program must leave exactly one result on the stack.
 pub fn validate_postfix(code: &[Instruction]) -> Result<(), String> {
     if code.len() > MAX_INSTRUCTIONS {
         return Err(format!("scene exceeds {MAX_INSTRUCTIONS} instructions"));
@@ -93,7 +107,7 @@ pub fn validate_postfix(code: &[Instruction]) -> Result<(), String> {
             depth -= 1;
         }
     }
-    if depth == 1 {
+    if code.is_empty() || depth == 1 {
         Ok(())
     } else {
         Err(format!("expected one result, found {depth}"))
@@ -115,38 +129,50 @@ struct IndexedRange {
     range: [f32; 2],
 }
 
-#[derive(Clone, Copy)]
 struct Sampling {
     version: u32,
     values: [f32; 3],
 }
 
 impl Scalar {
-    fn sample(self, controls: Sampling, valid: impl Fn(f32) -> bool) -> Result<f32, String> {
-        let ([a, b], t) = match self {
-            Self::Fixed(x) => ([x, x], 0.0),
-            Self::Ramp(pair) if controls.version == 1 => (pair, controls.values[0]),
-            Self::Indexed(r) if controls.version == 2 => (
-                r.range,
-                *controls
-                    .values
-                    .get(r.parameter)
-                    .ok_or("invalid parameter index")?,
-            ),
+    fn sample(self, controls: &Sampling, valid: impl Fn(f32) -> bool) -> Result<f32, String> {
+        let ([a, b], axis) = match self {
+            Self::Fixed(x) => ([x, x], None),
+            Self::Ramp(pair) if controls.version == 1 => (pair, Some(0)),
+            Self::Indexed(r) if controls.version == 2 && r.parameter < 3 => {
+                (r.range, Some(r.parameter))
+            }
             _ => return Err("range syntax does not match scene schema version".into()),
         };
         if ![a, b].iter().all(|&x| x.abs() <= MAX_MAGNITUDE && valid(x)) {
             return Err("invalid scene scalar or parameter endpoint".into());
         }
+        let t = axis.map_or(0.0, |i| controls.values[i]);
         // Weighted endpoints also preserve tiny positive dimensions at t = 1.
         Ok(if a == b { a } else { (1.0 - t) * a + t * b })
     }
 }
 
 type Vector = [Scalar; 3];
-fn vector(v: Vector, t: Sampling, positive: bool) -> Result<Vec3, String> {
+fn vector(v: Vector, t: &Sampling, positive: bool) -> Result<Vec3, String> {
     let [x, y, z] = v.map(|v| v.sample(t, |a| !positive || a > 0.0));
     Ok(Vec3::new(x?, y?, z?))
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Expr {
+    Empty(()),
+    Defined(Definition),
+}
+
+impl Expr {
+    fn emit(self, t: &Sampling, code: &mut Vec<Instruction>) -> Result<(), String> {
+        match self {
+            Expr::Empty(_) => Ok(()),
+            Expr::Defined(definition) => definition.emit(t, code),
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -156,25 +182,58 @@ enum Definition {
     Box(Vector, Vector),
     Torus(Vector, Scalar, Scalar),
     Cylinder(Vector, Scalar, Scalar),
-    Union(Box<Self>, Box<Self>),
-    Difference(Box<Self>, Box<Self>),
-    Intersection(Box<Self>, Box<Self>),
-    Smooth(Scalar, Box<Self>, Box<Self>),
-    SmoothSubtract(Scalar, Box<Self>, Box<Self>),
+    Union(Box<Expr>, Box<Expr>),
+    Difference(Box<Expr>, Box<Expr>),
+    Intersection(Box<Expr>, Box<Expr>),
+    Smooth(Scalar, Box<Expr>, Box<Expr>),
+    SmoothSubtract(Scalar, Box<Expr>, Box<Expr>),
 }
 
 impl Definition {
-    fn emit(self, t: Sampling, code: &mut Vec<Instruction>) -> Result<(), String> {
+    fn emit(self, t: &Sampling, code: &mut Vec<Instruction>) -> Result<(), String> {
         use Definition::*;
-        let mut join = |a: std::boxed::Box<Self>,
-                        b: std::boxed::Box<Self>,
-                        op,
-                        k|
-         -> Result<Instruction, String> {
+        // Fold null operands at compile time, never onto the postfix stack. Both
+        // children still undergo scalar and dimension validation.
+        fn join(
+            a: Expr,
+            b: Expr,
+            op: u32,
+            k: f32,
+            t: &Sampling,
+            code: &mut Vec<Instruction>,
+        ) -> Result<(), String> {
+            let start = code.len();
             a.emit(t, code)?;
+            let mid = code.len();
             b.emit(t, code)?;
-            Ok(Instruction::operator(op, k))
-        };
+            if matches!(op, SMOOTH | SMOOTH_SUBTRACT) && k < 0.0 {
+                return Err("negative blend width".into());
+            }
+            match (start != mid, mid != code.len()) {
+                (true, true) => push(code, Instruction::operator(op, k)),
+                (left, right) => {
+                    if op == INTERSECTION {
+                        code.truncate(start);
+                    } else if matches!(op, DIFFERENCE | SMOOTH_SUBTRACT) {
+                        if !left {
+                            code.truncate(start);
+                        } else if right {
+                            code.truncate(mid);
+                        }
+                    }
+                    // Union/smooth union take the non-empty operand. Subtracting
+                    // empty leaves the left intact; empty minus A stays empty.
+                    Ok(())
+                }
+            }
+        }
+        fn push(code: &mut Vec<Instruction>, ins: Instruction) -> Result<(), String> {
+            if code.len() == MAX_INSTRUCTIONS {
+                return Err("scene instruction limit exceeded".into());
+            }
+            code.push(ins);
+            Ok(())
+        }
         let instr = match self {
             Sphere(c, r) => Instruction::new(
                 SPHERE,
@@ -192,17 +251,15 @@ impl Definition {
                 vector(c, t, false)?,
                 Vec3::new(r.sample(t, |x| x > 0.0)?, h.sample(t, |x| x > 0.0)?, 0.0),
             ),
-            Union(a, b) => join(a, b, UNION, 0.0)?,
-            Difference(a, b) => join(a, b, DIFFERENCE, 0.0)?,
-            Intersection(a, b) => join(a, b, INTERSECTION, 0.0)?,
-            Smooth(k, a, b) => join(a, b, SMOOTH, k.sample(t, |x| x >= 0.0)?)?,
-            SmoothSubtract(k, a, b) => join(a, b, SMOOTH_SUBTRACT, k.sample(t, |x| x >= 0.0)?)?,
+            Union(a, b) => return join(*a, *b, UNION, 0.0, t, code),
+            Difference(a, b) => return join(*a, *b, DIFFERENCE, 0.0, t, code),
+            Intersection(a, b) => return join(*a, *b, INTERSECTION, 0.0, t, code),
+            Smooth(k, a, b) => return join(*a, *b, SMOOTH, k.sample(t, |x| x >= 0.0)?, t, code),
+            SmoothSubtract(k, a, b) => {
+                return join(*a, *b, SMOOTH_SUBTRACT, k.sample(t, |x| x >= 0.0)?, t, code);
+            }
         };
-        if code.len() == MAX_INSTRUCTIONS {
-            return Err("scene instruction limit exceeded".into());
-        }
-        code.push(instr);
-        Ok(())
+        push(code, instr)
     }
 }
 
@@ -214,9 +271,11 @@ struct Document {
     parameter: Option<String>,
     parameters: Option<[String; 3]>,
     tint: [f32; 3],
-    root: Definition,
+    root: Expr,
 }
 
+/// Scene controls are displayed uniformly as percentages. Pass normalized [0,1]
+/// fractions here: a single control can drive ramps with different physical units.
 pub fn load_json(text: &str, values: [f32; 3]) -> Result<Scene, String> {
     let doc: Document = serde_json::from_str(text).map_err(|e| e.to_string())?;
     let parameter_names = match (doc.schema_version, doc.parameter, doc.parameters) {
@@ -241,14 +300,19 @@ pub fn load_json(text: &str, values: [f32; 3]) -> Result<Scene, String> {
         return Err("expected finite parameters in [0,1]".into());
     }
     let mut code = Vec::new();
-    doc.root.emit(
-        Sampling {
-            version: doc.schema_version,
-            values,
-        },
-        &mut code,
-    )?;
-    Scene::compile(doc.name, parameter_names, doc.tint, code)
+    let controls = Sampling {
+        version: doc.schema_version,
+        values,
+    };
+    doc.root.emit(&controls, &mut code)?;
+    let parameter_count = if code.is_empty() {
+        0
+    } else if doc.schema_version == 1 {
+        1
+    } else {
+        3
+    };
+    Scene::compile(doc.name, parameter_names, parameter_count, doc.tint, code)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -258,6 +322,30 @@ pub enum StampShape {
     Box,
     Torus,
     Cylinder,
+    Capsule,
+    RoundedBox,
+}
+
+impl StampShape {
+    pub const ALL: [Self; 6] = [
+        Self::Sphere,
+        Self::Box,
+        Self::Torus,
+        Self::Cylinder,
+        Self::Capsule,
+        Self::RoundedBox,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Sphere => "Sphere",
+            Self::Box => "Box",
+            Self::Torus => "Torus",
+            Self::Cylinder => "Cylinder",
+            Self::Capsule => "Capsule",
+            Self::RoundedBox => "Rounded box",
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -291,7 +379,7 @@ impl StampAxis {
     }
 
     // A quarter turn about Z or X exchanges the axis extents. Signs drop out
-    // because all three oriented primitives are mirror-symmetric in local space.
+    // because the oriented primitives are mirror-symmetric in local space.
     fn world_extents(self, local: Vec3) -> Vec3 {
         match self {
             Self::Y => local,
@@ -315,9 +403,10 @@ pub struct Stamp {
     pub shape: StampShape,
     pub op: StampOp,
     pub center: [f32; 3],
-    /// Sphere or cylinder radius, or torus outer radius.
+    /// Sphere, cylinder or capsule radius, torus outer radius, or rounded-box corner radius.
     pub size: f32,
     pub half_extents: [f32; 3],
+    /// Cylinder half-height or capsule straight segment half-length (excluding caps).
     pub half_height: f32,
     pub axis: StampAxis,
     /// Smooth operator blend width in world units, independent of dimensions.
@@ -353,9 +442,18 @@ impl Stamp {
                 (TORUS, Vec3::new(0.72 * r, 0.28 * r, 0.0))
             }
             StampShape::Cylinder => (CYLINDER, Vec3::new(r, self.half_height, 0.0)),
+            StampShape::Capsule => (CAPSULE, Vec3::new(r, self.half_height, 0.0)),
+            StampShape::RoundedBox => (
+                ROUNDED_BOX,
+                self.axis.world_extents(Vec3::from_array(self.half_extents)),
+            ),
         };
         let mut leaf = Instruction::new(op, Vec3::from_array(self.center), size);
-        if matches!(op, TORUS | CYLINDER) {
+        if op == ROUNDED_BOX {
+            assert!(r > 0.0 && r <= MAX_MAGNITUDE, "invalid corner radius");
+            leaf.size[3] = r.min(size.min_element());
+        }
+        if matches!(op, TORUS | CYLINDER | CAPSULE) {
             leaf.op[1] = self.axis as u32;
         }
         let (op, width) = match self.op {
@@ -379,6 +477,14 @@ enum Shape {
     Torus(f32, f32),
     OrientedTorus(f32, f32, StampAxis),
     Cylinder(f32, f32, StampAxis),
+    Capsule(f32, f32, StampAxis),
+    RoundedBox(Vec3, f32), // Inner half-extents and corner radius.
+}
+
+#[inline]
+fn cuboid_field(q: Vec3, half: Vec3) -> f32 {
+    let d = q.abs() - half;
+    d.max(Vec3::ZERO).length() + d.max_element().min(0.0)
 }
 
 impl Shape {
@@ -386,10 +492,13 @@ impl Shape {
     fn field(self, q: Vec3) -> f32 {
         match self {
             Self::Sphere(r) => q.length() - r,
-            Self::Cuboid(half) => {
-                let d = q.abs() - half;
-                d.max(Vec3::ZERO).length() + d.max_element().min(0.0)
+            Self::Capsule(r, h, axis) => {
+                let mut local = axis.world_extents(q);
+                local.y -= local.y.clamp(-h, h);
+                local.length() - r
             }
+            Self::RoundedBox(inner, r) => cuboid_field(q, inner) - r,
+            Self::Cuboid(half) => cuboid_field(q, half),
             Self::Torus(r, s) => Vec2::new(Vec2::new(q.x, q.z).length() - r, q.y).length() - s,
             Self::OrientedTorus(r, s, axis) => {
                 (axis.radial_height(q) - Vec2::new(r, 0.0)).length() - s
@@ -429,7 +538,7 @@ type Id = u8;
 
 // Both child indices and all split data are local to the union node. One signed
 // plane test is usually enough in a spatially coherent cluster of primitives.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 enum Visit {
     Split {
         axis: u8,
@@ -488,7 +597,7 @@ impl Visit {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 enum Node {
     Leaf(Vec3, Shape),
     Union(Id, Id, Visit),
@@ -508,6 +617,14 @@ impl Node {
         let (shape, e) = match ins.op[0] {
             SPHERE => (Shape::Sphere(s.x), Vec3::splat(s.x)),
             BOX => (Shape::Cuboid(s), s),
+            CAPSULE => (
+                Shape::Capsule(s.x, s.y, axis),
+                axis.world_extents(Vec3::new(s.x, s.y + s.x, s.x)),
+            ),
+            ROUNDED_BOX => (
+                Shape::RoundedBox(s - Vec3::splat(ins.size[3]), ins.size[3]),
+                s,
+            ),
             TORUS => {
                 // Keep the original horizontal torus (including every lattice leaf)
                 // on its direct field path, without per-query axis dispatch.
@@ -556,10 +673,12 @@ impl Node {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Scene {
     pub name: String,
     pub parameter_names: [String; 3],
+    /// Number of schema controls, or zero for an empty compiled program.
+    pub parameter_count: usize,
     pub tint: [f32; 3],
     pub code: Vec<Instruction>,
     nodes: Vec<Node>,
@@ -571,6 +690,7 @@ impl Scene {
     fn compile(
         name: String,
         parameter_names: [String; 3],
+        parameter_count: usize,
         tint: [f32; 3],
         code: Vec<Instruction>,
     ) -> Result<Self, String> {
@@ -595,19 +715,28 @@ impl Scene {
         Ok(Self {
             name,
             parameter_names,
+            parameter_count,
             tint,
             code,
             nodes,
-            root_bounds: stack[0].1,
+            root_bounds: stack.pop().and_then(|(_, bounds)| bounds),
             scale,
         })
     }
 
-    /// Compose `scene op stamp`. Requires two free instructions and valid stamp
-    /// dimensions, position and blend width. Reuses the compiled tree.
+    /// Compose `scene op stamp`. A non-empty left operand needs two free
+    /// instructions. From empty, only an additive stamp emits a leaf.
     pub fn with_stamp(mut self, stamp: Stamp) -> Self {
+        let needed = if self.code.is_empty() && matches!(stamp.op, StampOp::Union | StampOp::Smooth)
+        {
+            1
+        } else if self.code.is_empty() {
+            0
+        } else {
+            2
+        };
         assert!(
-            self.code.len() + 2 <= MAX_INSTRUCTIONS,
+            self.code.len() + needed <= MAX_INSTRUCTIONS,
             "stamp exceeds instruction limit"
         );
         let [primitive, operator] = stamp.instructions();
@@ -615,6 +744,15 @@ impl Scene {
         let s = Vec3::from_slice(&primitive.size);
         let n = self.nodes.len();
         let (leaf, bounds) = Node::leaf(&primitive);
+        if n == 0 {
+            if matches!(stamp.op, StampOp::Union | StampOp::Smooth) {
+                self.nodes.push(leaf);
+                self.code.push(primitive);
+                self.root_bounds = bounds;
+                self.scale = self.scale.max(c.abs().max_element() + s.max_element());
+            }
+            return self;
+        }
         let (root, root_bounds) = Node::join(
             operator.op[0],
             operator.size[0],
@@ -633,6 +771,9 @@ impl Scene {
 
     #[inline]
     pub fn distance<const PRUNE: bool, const COUNT: bool>(&self, p: Vec3, evals: &mut u64) -> f32 {
+        if self.nodes.is_empty() {
+            return EMPTY_DISTANCE;
+        }
         // Plane offsets and evaluated distances can both have cancellation at the
         // surface. Scale the guard by the original coordinates, not the residual.
         let guard = if PRUNE {
@@ -711,7 +852,7 @@ fn smooth(a: f32, b: f32, k: f32) -> f32 {
     a.min(b) - h * h * k * 0.25
 }
 
-const DEMOS: [&str; 9] = [
+const DEMOS: [&str; 13] = [
     include_str!("../scenes/tidal_reliquary.json"),
     include_str!("../scenes/axial_coupler.json"),
     include_str!("../scenes/sliding_gallery.json"),
@@ -721,8 +862,41 @@ const DEMOS: [&str; 9] = [
     include_str!("../scenes/instant_camera.json"),
     include_str!("../scenes/stone_viaduct.json"),
     include_str!("../scenes/teacup_and_saucer.json"),
+    include_str!("../scenes/signal_mushroom.json"),
+    include_str!("../scenes/castle_keep.json"),
+    include_str!("../scenes/moon_lander.json"),
+    include_str!("../scenes/empty_workshop.json"),
 ];
 pub const DEMO_COUNT: usize = DEMOS.len();
+/// Slot zero on each page refers to the same editable workshop.
+const EMPTY_WORKSHOP: usize = DEMO_COUNT - 1;
+const CATALOG_PAGES: [&[usize]; 2] = [
+    &[EMPTY_WORKSHOP, 0, 1, 2, 3, 4, 5, 6, 7, 8],
+    &[EMPTY_WORKSHOP, 9, 10, 11],
+];
+
+pub fn catalog_page(page: usize) -> &'static [usize] {
+    CATALOG_PAGES.get(page).copied().unwrap_or_default()
+}
+
+pub fn catalog_index(page: usize, slot: usize) -> Option<usize> {
+    catalog_page(page).get(slot).copied()
+}
+
+#[cfg(test)]
+mod catalog_tests {
+    use super::*;
+
+    #[test]
+    fn both_menus_share_one_workshop_without_padding_the_last_page() {
+        assert_eq!(catalog_index(0, 0), Some(EMPTY_WORKSHOP));
+        assert_eq!(catalog_index(1, 0), Some(EMPTY_WORKSHOP));
+        assert_eq!(catalog_page(1)[1..], [9, 10, 11]);
+        assert!((4..10).all(|slot| catalog_index(1, slot).is_none()));
+        assert_eq!(catalog_index(2, 0), None);
+        assert_eq!(catalog_index(0, 10), None);
+    }
+}
 
 pub fn demo(index: usize, values: [f32; 3]) -> Scene {
     load_json(DEMOS[index], values).expect("validated built-in demo and normalized parameters")
@@ -785,6 +959,7 @@ pub fn fixture(count: usize, spacing: f32, chain: bool) -> Scene {
     Scene::compile(
         "Ring lattice".into(),
         ["Spacing".into(), String::new(), String::new()],
+        1,
         [0.34, 0.68, 0.78],
         code,
     )

@@ -32,26 +32,24 @@
 #let thin = table.hline(stroke: 0.4pt + luma(175))
 #let frames = csv("data/frames.csv", row-type: dictionary)
 #let run = json("data/run.json")
-#let tree = csv(
-    bytes(read("data/stamp-tree.csv").split("\n").filter(line => not line.starts-with("#")).join("\n")),
-    row-type: dictionary,
-)
-#let window-run = json("data/window.json")
+#let window-run = run.window
+#let metrics = run.benchmark_metrics.frame
+#let tree-metrics = run.benchmark_metrics.stamp_tree
+#let call-counts = run.primitive_evaluations
 #let labels = (few: [少量], many: [密集], sparse: [稀疏], chain: [深链], sculpture: [雕塑])
 #let fixtures = ("few", "many", "sparse", "chain")
 #let cases = fixtures + ("sculpture",)
 #let modes = ("serial-full", "serial-pruned", "rayon-full", "rayon-pruned")
-#let group(id, mode, w: 160) = frames.filter(r => r.case == id and r.mode == mode and int(r.width) == w)
-#let record(id, mode, w: 160) = group(id, mode, w: w).first()
-#let percentile(id, mode, p: 50, w: 160) = {
-    let xs = group(id, mode, w: w).map(r => float(r.ms)).sorted()
-    xs.at(calc.ceil(xs.len() * p / 100) - 1)
-}
 #let dec(x, n: 2) = str(calc.round(x, digits: n))
-#let delay(id, mode, w: 160) = dec(percentile(id, mode, w: w)) + " / " + dec(percentile(id, mode, p: 95, w: w))
-#let count(id, mode) = int(record(id, mode).primitive_evals)
+#let group(id, mode, w: 160) = frames.filter(r => r.case == id and r.mode == mode and int(r.width) == w)
+#let frame-key(case, mode, w: 160) = metrics.at(case + "/" + mode + "/" + str(w))
+#let record(id, mode, w: 160) = group(id, mode, w: w).first()
+#let delay(id, mode, w: 160) = dec(frame-key(id, mode, w: w).p50_ms) + " / " + dec(frame-key(id, mode, w: w).p95_ms)
+#let count(id, mode) = int(call-counts.at(id + "/" + mode))
+#let percentile(case, mode, w: 160) = float(frame-key(case, mode, w: w).p50_ms)
+#let table-delay(row) = dec(row.p50_ms) + " / " + dec(row.p95_ms)
 #let gpu = "wgpu-full"
-#let is-compute = run.adapter != none
+#let is-compute = run.benchmark_metrics.frame.at("sculpture/wgpu-full/160", default: none) != none
 #let names = (
     [镂空雕塑],
     [联轴器],
@@ -62,6 +60,9 @@
     [拍立得相机],
     [石拱高架桥],
     [茶杯与茶碟],
+    [信号蘑菇],
+    [城堡塔楼],
+    [登月舱],
 )
 #let photo(path, caption, pixel: false) = stack(
     dir: ttb,
@@ -85,47 +86,52 @@
 
 #figure(
     grid(
-        columns: (1fr,) * 3, gutter: 4pt,
-        ..names.enumerate().map(((i, name)) => photo("demo-" + str(i + 1) + ".png", str(i + 1) + "  " + name.text))
+        columns: (1fr,) * 3, gutter: 5pt,
+        ..names.enumerate().map(((index, name)) => photo("demo-" + str(index + 1) + ".png", name.text)),
     ),
-    caption: [九个预设。],
+    caption: [十二个有几何体的预设。],
 )
 
 == 演示
 
-+ 运行 `just run`。按 `1`--`9` 选场景，拖动旋转，滚轮缩放，`R` 复位相机。窗口启动即显示 CPU 画面。
-+ 选 `2` 打开联轴器。在 Stamp tool 中开启预览，选择 Cylinder、Axis Z 和 Subtract，设置半径、高度与中心。在同一位置改选 Smooth cut，调节 Blend width 可改变孔缘。Apply 保留这一层，Undo 撤销最近一层。
-+ `B` 在 CPU 全树和剪枝之间切换，`G` 或面板按钮选择计算设备。观察同一轮廓、孔壁阴影和底部帧耗时。
-+ 点击 Cost map 或按 `H` 进入 CPU 图元求值热力图。保持相机静止，在 Target 阶段按 `B` 比较全树与剪枝的查询量。
++ `just run` 启动窗口。场景菜单分页；`1`--`9` 选择模型，`0` 在任一页打开空白工作台。拖动或方向键旋转，滚轮或 `+`/`-` 缩放，`R` 复位相机，`F11` 切换全屏。
++ 在联轴器上打开 Stamp tool，选择 Cylinder、Axis Z、Subtract，调节半径、高度和中心；Preview 查看，Apply 提交图层，Backspace 或 Undo 移除最后一枚。切换 Smooth cut 和 Blend width 可调整刀口。
++ `B` 切换 CPU 全树/剪枝，`G` 试用设备计算；`H` 或 Cost map 显示当前后端的逐像素图元工作量。方向键旋转，`[`/`]` 调参数，`+`/`-` 缩放；点击数字精确输入。Tab 切换编辑字段，Enter 确认，Esc 取消字段编辑。场景参数显示百分比，Stamp 按世界单位输入；非法或越界值不会应用。
+
+含十二个可调预设和 Empty Workshop，可堆叠最多 $128$ 枚球、盒、圆环、圆柱、轴向胶囊或圆角盒印章，支持并、减、交、平滑并、平滑减。空工作台只有解析地面和光照；第一枚硬/平滑并集添加图元，其他运算保留为空集。要从零建模，应先在 Stamp tool 中选 Union 或 Smooth union。
 
 = 原理
 
 == 图元与组合
 
-设 $p$ 为世界坐标，$q=p-c$ 为相对图元中心的位置。场的符号描述点在内部、表面或外部（负、零、正）。球面只需一次长度计算。盒体的三个参数是半边长；对盒外点分别截取沿各轴越界的正分量，盒内点则保留到最近一面的负值。圆环绕 $y$ 轴，先在水平面求到圆心轴的径向距离，再求到管截面的距离。
+设 $p$ 为世界坐标，$q=p-c$ 为相对图元中心的位置。场值为负、零、正时，分别表示内部、表面、外部。六种印章的局部有符号距离如下。
 
 #figure(
     table(
         columns: (1fr, 2fr),
         align: left,
         rule,
-        table.header([*形状*], [*局部场值*]),
+        table.header([*图元*], [*局部有符号距离*]),
         thin, [球，半径 $r$],
-        $norm(q)-r$, [盒，半边长 $b$],
-        [$u=abs(q)-b$，$d=norm(max(u, 0))+min(max(u_x, u_y, u_z), 0)$], [圆环，主半径 $R$、管半径 $r$],
-        [$rho=sqrt(q_x^2+q_z^2)$，$d=sqrt((rho-R)^2+q_y^2)-r$], [有限圆柱，半径 $r$、半高 $h$],
-        [$u=(rho-r, abs(q_y)-h)$，$d=norm(max(u, 0))+min(max(u_1, u_2), 0)$], rule,
+        [$norm(q)-r$], [盒，半边长 $b$],
+        [$u=abs(q)-b$，$norm(max(u, 0))+min(max(u_x, u_y, u_z), 0)$], [圆环，主半径 $R$、管半径 $r$],
+        [$rho=norm((q_x,q_z))$，$norm((rho-R,q_y))-r$], [有限圆柱，半径 $r$、半高 $h$],
+        [$u=(rho-r,abs(q_y)-h)$，$norm(max(u, 0))+min(max(u_1, u_2), 0)$], [轴向胶囊，半径 $r$、直段半长 $h$],
+        [$norm(q - a * op("clamp")(q dot a, -h, h)) - r$；$a$ 为单位轴向量], [圆角盒，外半边 $b$、圆角 $r$],
+        [$u=abs(q)-(b-r)$，$norm(max(u, 0))+min(max(u_x, u_y, u_z), 0)-r$], rule,
     ),
-    caption: [盒体公式中的绝对值和与零的最大值逐分量计算。],
+    caption: [圆柱、圆环、胶囊的局部 Y 轴可对齐世界 X、Y、Z；圆角盒由内缩盒外扩圆角半径构造。],
 )
 
 设左、右子树的场值为 $a,b$。并集取 $min(a, b)$，交集取 $max(a, b)$，差集取 $max(a, -b)$。因此“盒减球”留下凹洞，“球减盒”留下球的剩余部分。平滑并集在两支场值接近时降低接缝附近的值：
 
 $ h=max(1-abs(a-b)/k, 0), quad d=min(a, b)-k h^2/4 quad (k>0). $
 
-融合宽度 $k=0$ 时直接取硬并集。融合区内梯度是两侧梯度的凸组合；`min`、`max` 和变号也保持 1-Lipschitz 性。组合场的绝对值因而仍可用作到零等值面的保守步长。
+融合宽度 $k=0$ 时直接取硬并集。融合区内梯度是两侧梯度的凸组合；`min`、`max` 和变号也保持 1-Lipschitz 性。组合场的绝对值因而仍可用作到零等值面的保守步长。平滑减法定义为 $-s(-a,b,k)$；宽度为零时退化为 $max(a, -b)$，与普通差运算一致。
 
-圆柱、圆环和非等边盒可将局部 $y$ 轴对齐世界 $x$、$y$ 或 $z$ 轴。对这三类轴对称或镜面对称图元，交换坐标轴即可求精确距离，包围界的半边长也须随轴交换。盒的三个局部尺寸独立可调，圆柱独立控制半径和高度。记平滑并集为 $s(a,b,k)$，平滑减法为 $-s(-a,b,k)$，零宽度退化为 $max(a, -b)$，光滑过渡宽度与印章尺寸独立。
+空工作台是零条指令，CPU 和 GPU 都将其解释为有限 miss 距离 $10^30$。并集或平滑并集与空集直接折叠为另一操作数；空集减任意形状仍为空集，任何形状减空集保持原样；与空集相交则为空集。这些恒等式在编译时应用，不生成无叶子的栈操作。场景参数用归一化 $[0,1]$ 控件在线性插值 JSON 端点，界面统一显示百分比；Stamp 的半径、盒半边、高度、位置和 blend 则直接按世界单位输入，其中 blend 不改变图元尺寸。
+
+圆柱、圆环和非等边盒可将局部 $y$ 轴对齐世界 $x$、$y$ 或 $z$ 轴。对这三类轴对称或镜面对称图元，交换坐标轴即可求精确距离，包围界的半边长也须随轴交换。盒的三个局部尺寸独立可调，圆柱独立控制半径和高度。圆环外半径为 $r$，内部实现取主半径 $0.72r$、管半径 $0.28r$；圆角盒的圆角半径不能超过最短半边。
 
 == 球面追踪与着色
 
@@ -159,7 +165,9 @@ JSON 场景定义有序二叉树；可调数值用参数索引和两个端点表
     caption: [最终由 softbuffer 呈现，GPU 无需承担窗口显示。],
 )
 
-每条指令是三个 $16$ 字节向量，共 $48$ 字节；相机与帧参数占 $96$ 字节。宿主在上传前检查操作码、栈下溢和最终栈深。解释器最多接收 $255$ 条指令和 $64$ 个操作数。
+每条指令是三个 $16$ 字节向量，共 $48$ 字节；相机与帧参数占 $96$ 字节。宿主在上传前检查操作码、栈下溢和最终栈深。解释器最多接收 $255$ 条指令和 $64$ 个操作数，因此独立构造程序最多含 $128$ 个叶子；印章编辑器也以此 ABI 预算最多 $128$ 枚。
+
+软缓冲区显示器不依赖 GPU 窗口表面。空闲 $180$ ms 后从四分之一画面逐步精化到目标尺寸。每个 CPU 帧分配 $16 times 16$ 瓦片，支持 Rayon 调度及瓦片边界取消；取消的旧帧不能覆盖新场景。`B` 只影响 CPU 路径。GPU 预热时依次探测原生 Vulkan、Metal、Direct3D 12、OpenGL 后端候选，按独显、集显、虚拟设备、其他、软件顺序筛选；要求计算着色器和足够的 workgroup、存储缓冲限额，并先实际创建管线和读回成功才标为可用。候选失败则继续尝试，全部失败由 CPU 接管。GPU 帧通过 $8 times 8$ 计算组写入 storage buffer，再复制到可映射缓冲等待并读回；最大视口为 $1440 times 1080$。
 
 == 保守剪枝
 
@@ -214,7 +222,7 @@ JSON 场景定义有序二叉树；可调数值用参数索引和两个端点表
 
 用 $8$ 个和 $32$ 个水平圆环检验数量影响。对 $32$ 个圆环，将中心间距从 $0.85$ 增至 $1.65$ 得到稀疏组；保持密集组几何不变，按输入顺序左结合得到深链组。两棵 $32$ 叶树的层数分别为 $6$ 和 $32$。第五组取默认雕塑，包含交、差与平滑并集。目标画质均为 $160 times 96$、每像素 $4$ 次采样。
 
-每个变体预热一次，再轮换执行 $#run.samples$ 轮。计时从调用渲染器开始，到主存中得到可用像素为止，包含 GPU 提交、等待和读回。设备初始化、场景编译、误差统计与窗口合成在计时区间外。p50/p95 使用排序后的最近秩。求值与步数在独立插桩帧记录，常规计时关闭计数。
+每种渲染路径和预览分辨率各预热一次，随后轮换计时 $#run.samples$ 轮。计时从调用渲染器开始，到主存中得到可用像素为止，包含 GPU 提交、等待和读回。设备初始化、场景编译、误差统计与窗口合成在计时区间外。p50/p95 使用排序后的最近秩。项目计数模式在另一次诊断帧统计 CPU 图元调用和追踪步数；硬件 shader 不返回相同的计数列。不同尺寸的预览按界面相同双线性放大后与全尺寸串行全树 RGB8 参考比较。
 
 #figure(
     table(
@@ -222,7 +230,16 @@ JSON 场景定义有序二叉树；可调数值用参数索引和两个端点表
         rule,
         table.header([*场景*], [*串行全树*], [*串行剪枝*], [*并行全树*], [*并行剪枝*]),
         thin,
-        ..fixtures.map(id => (labels.at(id), ..modes.map(m => delay(id, m)))).flatten(), rule,
+        ..fixtures
+            .map(id => (
+                labels.at(id),
+                delay(id, "serial-full"),
+                delay(id, "serial-pruned"),
+                delay(id, "rayon-full"),
+                delay(id, "rayon-pruned"),
+            ))
+            .flatten(),
+        rule,
     ),
     caption: [固定画质下逐项改变查询与调度。每格为帧延迟 p50 / p95，单位 #ms()。],
 )
@@ -250,14 +267,14 @@ JSON 场景定义有序二叉树；可调数值用参数索引和两个端点表
             label: [剪枝],
         ),
     ),
-    caption: [每帧球、盒、圆环的调用总数，包含主射线、阴影与法线探针。],
+    caption: [每帧球、盒、圆环的 CPU 图元调用总数，包含主射线、阴影与法线探针。],
 )
 
-稀疏组省去 $#dec(100 * (1 - count("sparse", "serial-pruned") / count("sparse", "serial-full")), n: 1)%$ 的图元求值，主射线和阴影仍共走 $#record("sparse", "serial-full").ray_steps$ 步。串行剪枝相对串行全树的 p50 加速比为 $#dec(percentile("sparse", "serial-full") / percentile("sparse", "serial-pruned"))$ 倍。固定剪枝模式，改用 Rayon 后另得 $#dec(percentile("sparse", "serial-pruned") / percentile("sparse", "rayon-pruned"))$ 倍。少量组的剪枝耗时是全树的 $#dec(percentile("few", "serial-pruned") / percentile("few", "serial-full"))$ 倍。
+稀疏组省去 $#dec(100 * (1 - count("sparse", "serial-pruned") / count("sparse", "serial-full")), n: 1)%$ 的图元求值，主射线和阴影仍共走 $#record("sparse", "serial-full").ray_steps$ 步。串行剪枝相对串行全树的 p50 加速比为 $#dec(percentile("sparse", "serial-full") / percentile("sparse", "serial-pruned"))$ 倍；固定剪枝模式改用 Rayon 后另得 $#dec(percentile("sparse", "serial-pruned") / percentile("sparse", "rayon-pruned"))$ 倍。少量组的剪枝耗时是全树的 $#dec(percentile("few", "serial-pruned") / percentile("few", "serial-full"))$ 倍。
 
 == 实际印章序列与热力图
 
-在默认雕塑上按行依次加入 $8 times 8$ 个球印章（半径 $0.33$，间距 $0.85$）。保持场景、相机、$160 times 96$ 四采样和 Rayon 剪枝一致，仅改变连续并集的结合顺序。两种布局分别预热，交替计时，计数在额外帧取得。以逐项添加的串行全树图像作共同参考。
+在 #raw(tree-metrics.settings.scene) 上按行依次加入 $#tree-metrics.settings.stamps$ 枚球印章（布局 #raw(tree-metrics.settings.layout)，半径 $#dec(tree-metrics.settings.radius)$，间距 $#dec(tree-metrics.settings.spacing)$）。保持场景、相机、分辨率与 Rayon 剪枝一致，仅改变连续并集的结合顺序。两种布局各预热一次，再交替计时 $#tree-metrics.incremental.n$ 轮，计数在额外插桩帧取得。以逐项添加的串行全树图像作共同参考。
 
 #figure(
     table(
@@ -267,15 +284,13 @@ JSON 场景定义有序二叉树；可调数值用参数索引和两个端点表
         thin,
         ..(("incremental", [按序左结合]), ("regrouped", [空间中位数]))
             .map(((key, label)) => {
-                let rows = tree.filter(r => r.variant == key)
-                let xs = rows.map(r => float(r.ms)).sorted()
-                let q(p) = dec(xs.at(calc.ceil(xs.len() * p / 100) - 1))
+                let metrics = tree-metrics.at(key)
                 (
                     label,
-                    q(50) + " / " + q(95),
-                    rows.first().primitive_evals,
-                    rows.first().ray_steps,
-                    str(calc.max(..rows.map(r => int(r.differing_pixels)))),
+                    dec(metrics.p50_ms) + " / " + dec(metrics.p95_ms),
+                    str(metrics.primitive_evals),
+                    str(metrics.ray_steps),
+                    str(metrics.differing_pixels_max),
                 )
             })
             .flatten(),
@@ -284,8 +299,10 @@ JSON 场景定义有序二叉树；可调数值用参数索引和两个端点表
     caption: [印章树重组消融，计时范围为渲染与主存帧缓冲交付。],
 )
 
-#let calls(key) = int(tree.find(r => r.variant == key).primitive_evals)
+#let calls(key) = float(tree-metrics.at(key).primitive_evals)
 本组的图元调用减少 $#dec(100 * (1 - calls("regrouped") / calls("incremental")), n: 1)%$。空间分组可整体跳过远端的一簇印章；短并集段或掺有其他操作的模型，其收益取决于查询点和子树的分布。表中渲染时间不含编辑后的重新编译开销。
+
+GPU 交互热图把 shader 执行到的图元解释器查询写入逐像素饱和计数缓冲；一个平滑/布尔运算本身不算图元求值。GPU 插桩可统计实际发生的主射线、法线偏移查询与阴影步调用；当阴影已离场而不再查询时不会人为计入完整上限。CPU 热图也以逐像素主射线、阴影和法线图元查询计数。
 
 #figure(
     grid(
@@ -293,7 +310,7 @@ JSON 场景定义有序二叉树；可调数值用参数索引和两个端点表
         gutter: 6pt,
         photo("heatmap-baseline.png", "CPU 全树"), photo("heatmap-pruned.png", "CPU 剪枝"),
     ),
-    caption: [同视角的每像素图元调用次数。包含全部子像素的主射线、阴影和法线查询。固定色阶从冷到暖，下界依次为 $0$、$128$、$256$、$512$、$1024$、$2048$、$4096$、$8192$。],
+    caption: [CPU 热图：同视角的逐像素图元调用次数。GPU 交互热图由实时 shader 计数，两种后端共享固定色阶：$0$、$128$、$256$、$512$、$1024$、$2048$、$4096$、$8192$。],
 )
 
 = 后端对照与交互开销
@@ -318,7 +335,7 @@ JSON 场景定义有序二叉树；可调数值用参数索引和两个端点表
         ),
         caption: [同一相机与四采样，含读回。p50 / p95 的单位为 #ms()；RGB 误差相对串行全树参考，通道范围 $0-255$。],
     )
-} else [本轮只取得 CPU 数据，设备失败原因为 #run.unavailable。]
+} else [当前帧样本未含 `wgpu-full` 对照行（采集适配器：`#run.adapter`，失败说明：`#run.unavailable`）。]
 
 #let target-cpu = frames.filter(r => int(r.width) == 160 and r.mode != gpu)
 本轮目标画质各 CPU 路径的最大通道误差为 $#calc.max(..target-cpu.map(r => int(r.max_rgb8)))$。
@@ -373,5 +390,5 @@ JSON 场景定义有序二叉树；可调数值用参数索引和两个端点表
 
 == 分工
 
-- #name.at(0)：距离场、保守剪枝、CPU/GPU 渲染与同画质消融验证以及报告。
-- #name.at(1)：预设与印章演示、相机和界面交互、效果对照图及现场项目展示。
+- #name.at(0)：SDF/CSG 语义与保守剪枝、CPU/GPU 计算实现和一致性/计数基准，报告的算法与性能分析。
+- #name.at(1)：预设模型与印章编辑、相机/窗口和参数交互、视觉对照素材，交互演示与项目展示。

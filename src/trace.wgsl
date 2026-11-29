@@ -19,6 +19,12 @@ var<storage, read> program: array<Instruction>;
 @group(0) @binding(2)
 var<storage, read_write> pixels: array<u32>;
 
+const HEATMAP: u32 = 8u; // Host-only flag in the sample mode lane.
+struct Counts {
+    steps: u32,
+    normal_queries: u32,
+}
+
 fn smooth_min(a: f32, b: f32, k: f32) -> f32 {
     if k == 0.0 {
         return min(a, b);
@@ -30,12 +36,15 @@ fn smooth_min(a: f32, b: f32, k: f32) -> f32 {
 // The host validates every program before upload: no underflow, max stack 64,
 // max length 255, exactly one final value. Binary ops pop rhs, then lhs.
 fn scene(p: vec3<f32>) -> f32 {
+    if frame.dims.z == 0u {
+        return 1.0e30;
+    }
     var stack: array<f32, 64>;
     var depth = 0u;
     for(var i = 0u; i < min(frame.dims.z, 255u); i++) {
         let inst = program[i];
         let op = inst.op.x;
-        if op <= 2u || op == 7u {
+        if op <= 2u || op == 7u || op == 9u || op == 10u {
             let q = p - inst.center.xyz;
             var d: f32;
             switch op {
@@ -43,6 +52,23 @@ fn scene(p: vec3<f32>) -> f32 {
                 case 1u {
                     let e = abs(q) - inst.size.xyz;
                     d = length(max(e, vec3<f32>(0.0))) + min(max(e.x, max(e.y, e.z)), 0.0);
+                }
+                case 9u {
+                    // Capsule segment is centered on and aligned with the selected axis.
+                    var local = q;
+                    if inst.op.y == 1u {
+                        local = q.yxz;
+                    }
+                    if inst.op.y == 2u {
+                        local = q.xzy;
+                    }
+                    local.y -= clamp(local.y, -inst.size.y, inst.size.y);
+                    d = length(local) - inst.size.x;
+                }
+                case 10u {
+                    let radius = inst.size.w;
+                    let e = abs(q) - (inst.size.xyz - vec3<f32>(radius));
+                    d = length(max(e, vec3<f32>(0.0))) + min(max(e.x, max(e.y, e.z)), 0.0) - radius;
                 }
                 default {
                     // Local Y is the symmetry axis. Both fields are even in every coordinate.
@@ -107,21 +133,25 @@ fn normal(p: vec3<f32>) -> vec3<f32> {
 }
 
 const LIGHT = vec3<f32>(-0.48, 0.8, 0.36);
-fn shadow(origin: vec3<f32>) -> f32 {
+fn shadow(origin: vec3<f32>, counts: ptr<function, Counts>) -> f32 {
     var v = 1.0;
     var s = 0.012;
-    for(var i = 0u; i < 48u && s <= 12.0; i++) {
+    var i = 0u;
+    while i < 48u && s <= 12.0 {
+        i++;
         let d = scene(origin + s * LIGHT);
         if d < 0.001 {
-            return 0.0;
+            v = 0.0;
+            break;
         }
         v = min(v, 12.0 * d / s);
         s += d;
     }
+    if (frame.dims.w & HEATMAP) != 0u { (*counts).steps += i; }
     return v;
 }
 
-fn trace(rd: vec3<f32>) -> vec3<f32> {
+fn trace(rd: vec3<f32>, counts: ptr<function, Counts>) -> vec3<f32> {
     let eye = frame.eye.xyz;
     let sky = mix(
             vec3<f32>(0.20, 0.30, 0.40),
@@ -137,7 +167,9 @@ fn trace(rd: vec3<f32>) -> vec3<f32> {
     }
     var t = 0.0;
     var object_hit = false;
-    for(var i = 0u; i < 128u && t <= min(plane_t, 32.0); i++) {
+    var i = 0u;
+    while i < 128u && t <= min(plane_t, 32.0) {
+        i++;
         let d = abs(scene(eye + t * rd));
         if d < 0.001 {
             object_hit = true;
@@ -145,6 +177,7 @@ fn trace(rd: vec3<f32>) -> vec3<f32> {
         }
         t += d;
     }
+    if (frame.dims.w & HEATMAP) != 0u { (*counts).steps += i; }
     if !object_hit {
         if plane_t > 32.0 {
             return sky;
@@ -158,6 +191,7 @@ fn trace(rd: vec3<f32>) -> vec3<f32> {
     var rim = 0.0;
     if object_hit {
         n = normal(p);
+        if (frame.dims.w & HEATMAP) != 0u { (*counts).normal_queries += 6u; }
         base = mix(
                 frame.tint.xyz,
                 vec3<f32>(0.95, 0.55, 0.21),
@@ -171,7 +205,7 @@ fn trace(rd: vec3<f32>) -> vec3<f32> {
     let nl = max(dot(n, LIGHT), 0.0);
     var v = 1.0;
     if nl > 0.0 {
-        v = shadow(p + 0.006 * n);
+        v = shadow(p + 0.006 * n, counts);
     }
     let h = normalized_or_up(LIGHT - rd);
     let spec = pow(max(dot(n, h), 0.0), 32.0) * v * nl;
@@ -183,9 +217,9 @@ fn trace(rd: vec3<f32>) -> vec3<f32> {
     return mix(color, sky, fog * fog);
 }
 
-fn sample_pixel(position: vec2<f32>) -> vec3<f32> {
+fn sample_pixel(position: vec2<f32>, counts: ptr<function, Counts>) -> vec3<f32> {
     let uv = position * 2.0 / vec2<f32>(frame.dims.xy) - 1.0;
-    return trace(normalize(frame.forward.xyz + uv.x * frame.right.xyz - uv.y * frame.up.xyz));
+    return trace(normalize(frame.forward.xyz + uv.x * frame.right.xyz - uv.y * frame.up.xyz), counts);
 }
 
 @compute @workgroup_size(8, 8, 1)
@@ -193,18 +227,29 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     if any(id.xy >= frame.dims.xy) {
         return;
     }
+    let pixel_index = id.y * frame.dims.x + id.x;
+    var counts: Counts;
     let origin = vec2<f32>(id.xy);
     var color = vec3<f32>(0.0);
-    if frame.dims.w == 1u {
-        color = sample_pixel(origin + vec2<f32>(0.5));
+    if (frame.dims.w & ~HEATMAP) == 1u {
+        color = sample_pixel(origin + vec2<f32>(0.5), &counts);
     } else {
         for(var y = 0u; y < 2u; y++) {
             for(var x = 0u; x < 2u; x++) {
-                color += sample_pixel(origin + (vec2<f32>(f32(x), f32(y)) * 0.5 + 0.25));
+                color += sample_pixel(origin + (vec2<f32>(f32(x), f32(y)) * 0.5 + 0.25), &counts);
             }
         }
         color *= 0.25;
     }
-    let rgb = vec3<u32>(sqrt(clamp(color, vec3<f32>(0.0), vec3<f32>(1.0))) * 255.0 + 0.5);
-    pixels[id.y * frame.dims.x + id.x] = (rgb.r << 16u) | (rgb.g << 8u) | rgb.b;
+    if (frame.dims.w & HEATMAP) != 0u {
+        // Full binary postfix programs evaluate every leaf once per query.
+        // This formula also gives zero for the empty program.
+        let leaves = (frame.dims.z + 1u) / 2u;
+        let evals = (counts.steps + counts.normal_queries) * leaves;
+        // At most 4*(128+48) = 704 steps, (704+4*6)*128 = 93,184 evals.
+        pixels[pixel_index] = (evals << 10u) | counts.steps;
+    } else {
+        let rgb = vec3<u32>(sqrt(clamp(color, vec3<f32>(0.0), vec3<f32>(1.0))) * 255.0 + 0.5);
+        pixels[pixel_index] = (rgb.r << 16u) | (rgb.g << 8u) | rgb.b;
+    }
 }

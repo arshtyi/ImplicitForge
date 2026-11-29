@@ -22,8 +22,8 @@ fn required_limits(allowed: &Limits) -> Limits {
         max_storage_buffers_per_shader_stage: 2,
         max_storage_buffer_binding_size: STORAGE_BYTES,
         max_buffer_size: u64::from(STORAGE_BYTES),
-        // Two live three-descriptor groups while growing the readback buffers.
-        max_non_sampler_bindings: 6,
+        // One uniform plus two storage bindings in the render bind group.
+        max_non_sampler_bindings: 3,
         max_compute_invocations_per_workgroup: WORKGROUP * WORKGROUP,
         max_compute_workgroup_size_x: WORKGROUP,
         max_compute_workgroup_size_y: WORKGROUP,
@@ -304,6 +304,9 @@ mod tests {
         assert_eq!(needs.max_storage_buffer_binding_size, 1440 * 1080 * 4);
         assert_eq!(needs.max_compute_workgroups_per_dimension, 180);
         assert_eq!(needs.max_uniform_buffer_binding_size, 96);
+        assert_eq!(needs.max_bindings_per_bind_group, 3);
+        assert_eq!(needs.max_storage_buffers_per_shader_stage, 2);
+        assert_eq!(needs.max_non_sampler_bindings, 3);
         assert_eq!(needs.max_compute_invocations_per_workgroup, 64);
         assert_eq!(needs.max_texture_dimension_2d, 0);
         assert!(needs.check_limits(&needs));

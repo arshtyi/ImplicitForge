@@ -512,6 +512,10 @@ mod tests {
                     }
                 }
             }
+            if scene.code.is_empty() {
+                assert_eq!(object_pixels, 0, "empty workshop must have no silhouette");
+                continue;
+            }
             assert!(
                 object_pixels > w * h / 30,
                 "{} occupies too little of the default view",

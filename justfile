@@ -27,6 +27,11 @@ run *args:
 run *args:
     @cargo run --locked --release -- %*
 
+check: fmt lint test
+    uv run --locked --directory report ruff format --check
+    uv run --locked --directory report ruff check
+    uv run --locked --directory report ty check
+
 fmt:
     cargo fmt --all --check
 

@@ -7,7 +7,27 @@ impl Scene {
     /// Appends stamps in order, spatially regrouping only consecutive hard unions.
     /// Existing geometry is an opaque left operand; every non-union stamp is a barrier.
     pub fn with_stamps(mut self, stamps: &[Stamp], regroup: bool) -> Self {
-        let extra = stamps.len().checked_mul(2).expect("stamp count overflow");
+        // Before the first additive stamp, non-additive CSG has empty result.
+        // Validate those stamps, though they consume no code or tree nodes.
+        let mut stamps = stamps;
+        if self.code.is_empty() {
+            while let Some((stamp, rest)) = stamps.split_first() {
+                if matches!(stamp.op, StampOp::Union | StampOp::Smooth) {
+                    break;
+                }
+                stamp.instructions();
+                stamps = rest;
+            }
+        }
+        let extra = if stamps.is_empty() {
+            0
+        } else if self.code.is_empty() && matches!(stamps[0].op, StampOp::Union | StampOp::Smooth) {
+            1 + 2 * (stamps.len() - 1)
+        } else if self.code.is_empty() {
+            2 * (stamps.len() - 1)
+        } else {
+            2 * stamps.len()
+        };
         assert!(
             self.code.len() + extra <= MAX_INSTRUCTIONS,
             "stamps exceed instruction limit"
@@ -32,17 +52,31 @@ impl Scene {
                     .iter()
                     .map(|stamp| stamp.instructions()[0])
                     .collect();
+                let needs_join = !code.is_empty();
                 append_spatial_union(&mut leaves, &mut code);
-                code.push(Instruction::operator(UNION, 0.0));
+                if needs_join {
+                    code.push(Instruction::operator(UNION, 0.0));
+                }
                 start = end;
             } else {
                 let [leaf, operator] = stamps[start].instructions();
-                code.extend([leaf, operator]);
+                if code.is_empty() {
+                    debug_assert_eq!(stamps[start].op, StampOp::Smooth);
+                    code.push(leaf);
+                } else {
+                    code.extend([leaf, operator]);
+                }
                 start += 1;
             }
         }
-        Scene::compile(self.name, self.parameter_names, self.tint, code)
-            .expect("valid stamp composition within ABI limits")
+        Scene::compile(
+            self.name,
+            self.parameter_names,
+            self.parameter_count,
+            self.tint,
+            code,
+        )
+        .expect("valid stamp composition within ABI limits")
     }
 }
 

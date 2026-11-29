@@ -236,12 +236,21 @@ fn run(rx: Receiver<Command>, stop: Arc<AtomicBool>, proxy: EventLoopProxy<Event
                 let cancel = || stop.load(Ordering::Relaxed);
                 let result = if job.heatmap {
                     match job.backend {
+                        Backend::Gpu | Backend::Software => {
+                            let gpu = adapter
+                                .as_mut()
+                                .expect("adapter installed before GPU diagnostics");
+                            driver_call(|| gpu.render_heatmap(&job.scene, &params))
+                                .map(|frame| Some((frame.pixels, frame.steps, frame.evals)))
+                        }
                         Backend::CpuPruned => {
                             Ok(heatmap::<true>(&job.scene, &params, true, &cancel)
                                 .map(|frame| (frame.pixels, frame.steps, frame.evals)))
                         }
-                        _ => Ok(heatmap::<false>(&job.scene, &params, true, &cancel)
-                            .map(|frame| (frame.pixels, frame.steps, frame.evals))),
+                        Backend::CpuBaseline => {
+                            Ok(heatmap::<false>(&job.scene, &params, true, &cancel)
+                                .map(|frame| (frame.pixels, frame.steps, frame.evals)))
+                        }
                     }
                 } else {
                     match job.backend {

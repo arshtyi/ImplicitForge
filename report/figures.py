@@ -89,9 +89,9 @@ def generate() -> FigureMetrics:
             save_png(name, W, H, read_frame(tmp / f"{name}.ppm"))
         base = read_frame(tmp / "demo-1.ppm")
         save_png("demo-1", W, H, base)
-        for i in range(2, 10):
-            name = f"demo-{i}"
-            save_png(name, W, H, read_frame(tmp / f"{name}.ppm"))
+        for image in tmp.glob("demo-*.ppm"):
+            if image.stem != "demo-1":
+                save_png(image.stem, W, H, read_frame(image))
         stamped = read_frame(tmp / "stamped.ppm")
         save_png("stamped", W, H, stamped)
         edit = differences("default vs stamped", base, stamped)

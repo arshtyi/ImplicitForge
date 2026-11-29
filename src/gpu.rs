@@ -4,7 +4,7 @@
 use std::sync::{Arc, OnceLock, mpsc};
 use std::time::Duration;
 
-use crate::render::Params;
+use crate::render::{Frame, Params, heat_color};
 use crate::scene::{Instruction, MAX_INSTRUCTIONS, Scene, validate_postfix};
 use wgpu::BufferUsages as Usage;
 
@@ -121,7 +121,7 @@ impl Gpu {
     fn allocate_frame(&self, capacity: u64) -> FrameBuffers {
         let output = buffer(
             &self.device,
-            "RGB pixels",
+            "trace output",
             capacity,
             Usage::STORAGE | Usage::COPY_SRC,
         );
@@ -157,9 +157,25 @@ impl Gpu {
     }
 
     pub fn render(&mut self, scene: &Scene, params: &Params) -> Result<Vec<u32>, String> {
+        Ok(self.render_frame(scene, params, false)?.pixels)
+    }
+
+    pub fn render_heatmap(&mut self, scene: &Scene, params: &Params) -> Result<Frame, String> {
+        self.render_frame(scene, params, true)
+    }
+
+    fn render_frame(
+        &mut self,
+        scene: &Scene,
+        params: &Params,
+        heatmap: bool,
+    ) -> Result<Frame, String> {
         self.check_device()?;
         validate_postfix(&scene.code)?;
-        let [width, height, n, _] = params.dims;
+        let [width, height, n, mode] = params.dims;
+        if mode != 1 && mode != 4 {
+            return Err(format!("Unsupported sample mode {mode}"));
+        }
         if n as usize != scene.code.len() {
             return Err("Camera instruction count disagrees with scene".into());
         }
@@ -196,10 +212,16 @@ impl Gpu {
             self.check_device()?;
         }
         let frame = self.frame.as_ref().expect("frame allocated above");
+        let mut dispatch_params = *params;
+        if heatmap {
+            dispatch_params.dims[3] |= 8;
+        }
         self.queue
-            .write_buffer(&self.params, 0, bytemuck::bytes_of(params));
-        self.queue
-            .write_buffer(&self.instructions, 0, bytemuck::cast_slice(&scene.code));
+            .write_buffer(&self.params, 0, bytemuck::bytes_of(&dispatch_params));
+        if !scene.code.is_empty() {
+            self.queue
+                .write_buffer(&self.instructions, 0, bytemuck::cast_slice(&scene.code));
+        }
         let mut encoder = self.device.create_command_encoder(&Default::default());
         {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
@@ -213,8 +235,8 @@ impl Gpu {
 
         let slice = frame.staging.slice(0..transfer_bytes);
         let (tx, rx) = mpsc::sync_channel(1);
-        slice.map_async(wgpu::MapMode::Read, move |r| {
-            let _ = tx.send(r);
+        slice.map_async(wgpu::MapMode::Read, move |result| {
+            let _ = tx.send(result);
         });
         // Native poll waits for execution AND delivers map callbacks. An
         // unhealthy/timed-out device must never feed a stale staging image.
@@ -230,10 +252,31 @@ impl Gpu {
         self.check_device()?;
         rx.try_recv()
             .map_err(|e| format!("Missing readback callback: {e}"))?
-            .map_err(|e| format!("Cannot map staging buffer: {e}"))?;
-        let pixels = bytemuck::cast_slice(&slice.get_mapped_range()[..bytes as usize]).to_vec();
+            .map_err(|e| format!("Cannot map pixel staging buffer: {e}"))?;
+        let mapped = slice.get_mapped_range();
+        let words: &[u32] = bytemuck::cast_slice(&mapped[..bytes as usize]);
+        let (mut steps, mut evals) = (0u64, 0u64);
+        let pixels = if heatmap {
+            words
+                .iter()
+                .map(|&word| {
+                    // trace.wgsl stores march steps in the low ten bits.
+                    steps += u64::from(word & 0x3ff);
+                    let pixel_evals = u64::from(word >> 10);
+                    evals += pixel_evals;
+                    heat_color(pixel_evals)
+                })
+                .collect()
+        } else {
+            words.to_vec()
+        };
+        drop(mapped);
         frame.staging.unmap();
-        Ok(pixels)
+        Ok(Frame {
+            pixels,
+            evals,
+            steps,
+        })
     }
 }
 
@@ -282,6 +325,8 @@ mod tests {
             (StampShape::Sphere, StampOp::Smooth, StampAxis::Y),
             (StampShape::Cylinder, StampOp::SmoothSubtract, StampAxis::Z),
             (StampShape::Cylinder, StampOp::Union, StampAxis::X),
+            (StampShape::Capsule, StampOp::Union, StampAxis::Z),
+            (StampShape::RoundedBox, StampOp::Union, StampAxis::X),
         ]
         .into_iter()
         .map(|(shape, op, axis)| {
@@ -360,10 +405,124 @@ mod tests {
                 );
             }
         }
-        compare_field_samples(&mut gpu);
+        compare_heatmap_counts(&mut gpu);
+        compare_field_samples(gpu);
     }
 
-    fn compare_field_samples(gpu: &mut Gpu) {
+    fn compare_heatmap_counts(gpu: &mut Gpu) {
+        use crate::render::heatmap;
+
+        let empty_workshop = || {
+            crate::scene::load_json(include_str!("../scenes/empty_workshop.json"), [0.5; 3])
+                .unwrap()
+        };
+        let empty = empty_workshop();
+        let mut solid = empty_workshop();
+        // Coincident unit boxes preserve the analytic field at maximum program length.
+        for _ in 0..128 {
+            solid = solid.with_stamp(Stamp {
+                shape: StampShape::Box,
+                center: [0.; 3],
+                half_extents: [1.; 3],
+                ..Stamp::default()
+            });
+        }
+        for (scene, eye, dir, steps, evals) in [
+            // The empty field takes one primary step, and the floor adds one shadow step.
+            (&empty, [0., 0., 0., 0.], [0., 1., 0., 0.], 1, 0),
+            (&empty, [0., 0., 0., 0.], [0., -1., 0., 0.], 2, 0),
+            // A distant floor hit samples the full field twice, without normal probes.
+            (&solid, [-64., 0., 0., 0.], [0., -1., 0., 0.], 2, 256),
+            // The unlit box face takes two primary steps and six normal probes.
+            (&solid, [0., 0., -3., 0.], [0., 0., 1., 0.], 2, 1024),
+            // Parallel to the face at distance 1/256, all 128 steps stay beside it.
+            // Four samples exercise the tenth step bit and seventeenth eval bit.
+            (
+                &solid,
+                [1. + 1. / 256., 0., 0., 0.],
+                [0., 0., 1., 0.],
+                128,
+                16384,
+            ),
+        ] {
+            let mut ray = Params::new(scene, Camera::default(), 1, 1);
+            ray.eye = eye;
+            ray.forward = dir;
+            // All four final-quality subsamples trace the same analytic ray.
+            ray.right = [0.; 4];
+            ray.up = [0.; 4];
+            for params in [ray.single_sample(), ray] {
+                let samples = u64::from(params.dims[3]);
+                let actual = gpu.render_heatmap(scene, &params).unwrap();
+                assert_eq!(
+                    (actual.steps, actual.evals),
+                    (steps * samples, evals * samples)
+                );
+                assert_eq!(actual.pixels.len(), 1);
+                assert_eq!(actual.pixels[0], heat_color(evals * samples));
+            }
+        }
+
+        let scenes = (0..DEMO_COUNT).map(|i| demo(i, [0.45, 0.62, 0.28]));
+        let stamp_ops = [
+            StampOp::Union,
+            StampOp::Subtract,
+            StampOp::Intersect,
+            StampOp::Smooth,
+            StampOp::SmoothSubtract,
+        ]
+        .into_iter()
+        .map(|op| {
+            demo(1, [0.45, 0.62, 0.28]).with_stamp(Stamp {
+                shape: StampShape::Box,
+                op,
+                axis: StampAxis::Y,
+                center: [0.2, 0.6, 0.35],
+                size: 0.64,
+                half_extents: [0.3, 0.65, 0.4],
+                half_height: 0.4,
+                blend: 0.22,
+            })
+        });
+        for (scene_index, scene) in scenes.chain(stamp_ops).enumerate() {
+            for (width, height) in [(65, 43), (127, 89)] {
+                let base = Params::new(&scene, Camera::default(), width, height);
+                for params in [base.single_sample(), base] {
+                    let reference = heatmap::<false>(&scene, &params, false, &|| false).unwrap();
+                    let actual = gpu.render_heatmap(&scene, &params).unwrap();
+                    assert_eq!(actual.pixels.len(), reference.pixels.len());
+                    let different = actual
+                        .pixels
+                        .iter()
+                        .zip(&reference.pixels)
+                        .filter(|(a, b)| a != b)
+                        .count();
+                    // Rounding at hit and shadow thresholds can change a ray's
+                    // path. Allow 1% outlier pixels and a 1% aggregate deviation.
+                    assert!(
+                        different * 100 <= actual.pixels.len(),
+                        "scene {scene_index}, {width}x{height}, mode {}: {different}/{} heat bins differ on {}",
+                        params.dims[3],
+                        actual.pixels.len(),
+                        gpu.name
+                    );
+                    for (stat, observed, expected) in [
+                        ("steps", actual.steps, reference.steps),
+                        ("evals", actual.evals, reference.evals),
+                    ] {
+                        assert!(
+                            observed.abs_diff(expected) * 100 <= expected,
+                            "scene {scene_index}, {width}x{height}, mode {}: GPU {stat}={observed}, CPU={expected} on {}",
+                            params.dims[3],
+                            gpu.name
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    fn compare_field_samples(mut gpu: Gpu) {
         // Exercise the production scene() interpreter directly, including negative
         // and off-surface distances that a shaded image cannot discriminate.
         let module = gpu
